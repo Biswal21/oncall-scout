@@ -1,0 +1,21 @@
+{
+  "version": "4",
+  "groupKey": "{}:{alertname=\"HighErrorRate\"}",
+  "status": "firing",
+  "receiver": "oncall-scout",
+  "groupLabels": {"alertname": "HighErrorRate"},
+  "commonLabels": {"alertname": "HighErrorRate", "service": "orders", "severity": "page"},
+  "commonAnnotations": {"summary": "orders: 5xx rate above 5% for 5m"},
+  "externalURL": "http://localhost:9093",
+  "alerts": [
+    {
+      "status": "firing",
+      "labels": {"alertname": "HighErrorRate", "service": "orders", "severity": "page", "instance": "orders:8080"},
+      "annotations": {"summary": "orders: 5xx rate above 5% for 5m", "description": "Error ratio is 0.12"},
+      "startsAt": "2026-12-07T10:00:00Z",
+      "endsAt": "0001-01-01T00:00:00Z",
+      "generatorURL": "http://localhost:9090/graph?g0.expr=job%3Aerrors%3Aratio5m",
+      "fingerprint": "abc123"
+    }
+  ]
+}
