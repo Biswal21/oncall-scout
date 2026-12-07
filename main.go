@@ -1,11 +1,13 @@
-// oncall-scout receives Alertmanager webhooks and writes one triage note per alert group.
-// Phase 1: notes + optional Slack post. The LLM triage step comes next.
+// oncall-scout receives Alertmanager webhooks, writes one note per alert group,
+// and (when ANTHROPIC_API_KEY is set) runs a read-only triage agent on firing alerts.
 package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"log"
 	"net/http"
 	"os"
@@ -13,7 +15,13 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"sync"
 	"time"
+
+	"github.com/anthropics/anthropic-sdk-go/v2"
+
+	"github.com/Biswal21/oncall-scout/internal/agent"
+	"github.com/Biswal21/oncall-scout/internal/tools"
 )
 
 // Alertmanager webhook payload (version "4").
@@ -44,6 +52,9 @@ type server struct {
 	slackURL string // empty = Slack off
 	client   *http.Client
 	now      func() time.Time
+	// newAgent builds a triage agent that writes its audit log to w. nil = triage off.
+	newAgent func(w io.Writer) *agent.Agent
+	wg       sync.WaitGroup // running triages
 }
 
 func main() {
@@ -53,9 +64,25 @@ func main() {
 		client:   &http.Client{Timeout: 10 * time.Second},
 		now:      time.Now,
 	}
+	if os.Getenv("ANTHROPIC_API_KEY") != "" {
+		client := anthropic.NewClient() // reads ANTHROPIC_API_KEY
+		toolset := tools.All(tools.Config{
+			PromURL: envOr("PROM_URL", "http://localhost:9090"),
+			LokiURL: envOr("LOKI_URL", "http://localhost:3100"),
+			RepoDir: os.Getenv("REPO_DIR"),
+		})
+		s.newAgent = func(w io.Writer) *agent.Agent {
+			return &agent.Agent{
+				Model:   &client.Messages,
+				ModelID: envOr("TRIAGE_MODEL", "claude-opus-5-5"),
+				Effort:  anthropic.OutputConfigEffort(envOr("TRIAGE_EFFORT", "medium")),
+				Tools:   toolset, MaxTurns: 8, MaxToolsPerTurn: 6, Timeout: 90 * time.Second, Audit: w,
+			}
+		}
+	}
 	addr := envOr("ADDR", ":9095")
 	http.HandleFunc("/alerts", s.handleAlerts)
-	log.Printf("oncall-scout listening on %s (slack: %v)", addr, s.slackURL != "")
+	log.Printf("oncall-scout listening on %s (slack: %v, triage: %v)", addr, s.slackURL != "", s.newAgent != nil)
 	log.Fatal(http.ListenAndServe(addr, nil))
 }
 
@@ -73,28 +100,65 @@ func (s *server) handleAlerts(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "no alerts in payload", http.StatusBadRequest)
 		return
 	}
-	note := renderNote(p, s.now())
-	path, err := s.writeNote(p, note)
+	path, err := s.writeNote(p, renderNote(p, s.now()))
 	if err != nil {
 		log.Printf("write note: %v", err)
 		http.Error(w, "could not write note", http.StatusInternalServerError)
 		return
 	}
 	log.Printf("note written: %s", path)
-	if s.slackURL != "" {
-		// Slack failure must not lose the alert: the note is already on disk.
-		if err := s.postSlack(slackText(p)); err != nil {
-			log.Printf("slack: %v", err)
-		}
+	if s.newAgent != nil && p.Status == "firing" {
+		// Triage takes tens of seconds; Alertmanager would time out and retry, so answer now.
+		s.wg.Add(1)
+		go func() {
+			defer s.wg.Done()
+			s.triage(p, path)
+		}()
+	} else {
+		s.notifySlack(slackText(p, ""))
 	}
 	w.WriteHeader(http.StatusAccepted)
 }
+
+func (s *server) triage(p Payload, notePath string) {
+	auditPath := strings.TrimSuffix(notePath, ".md") + ".audit.jsonl"
+	audit, err := os.Create(auditPath)
+	if err != nil {
+		log.Printf("audit log: %v", err)
+		return
+	}
+	defer audit.Close()
+	res, err := s.newAgent(audit).Triage(context.Background(), renderAlerts(p))
+	if err != nil {
+		log.Printf("triage %s: %v", notePath, err)
+	}
+	section := fmt.Sprintf("%s\n\n_Turns: %d, tokens in/out: %d/%d, audit: %s_",
+		res.Note, res.Turns, res.InputTokens, res.OutputTokens, filepath.Base(auditPath))
+	note, err := os.ReadFile(notePath)
+	if err == nil {
+		err = os.WriteFile(notePath, []byte(strings.Replace(string(note), pendingTriage, section, 1)), 0o644)
+	}
+	if err != nil {
+		log.Printf("update note: %v", err)
+	}
+	s.notifySlack(slackText(p, res.Note))
+}
+
+const pendingTriage = "## Triage\n\n_Pending, or triage is off (set ANTHROPIC_API_KEY)._"
 
 func renderNote(p Payload, at time.Time) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "# %s (%s)\n\n", alertName(p), p.Status)
 	fmt.Fprintf(&b, "- Received: %s\n- Alerts in group: %d\n- Receiver: %s\n\n", at.Format(time.RFC3339), len(p.Alerts), p.Receiver)
-	b.WriteString("## Triage\n\n_Not implemented yet (agent loop is the next milestone)._\n\n## Alerts\n\n")
+	b.WriteString(pendingTriage + "\n\n")
+	b.WriteString(renderAlerts(p))
+	return b.String()
+}
+
+// renderAlerts is the alert evidence: written to the note and given to the agent (as untrusted data).
+func renderAlerts(p Payload) string {
+	var b strings.Builder
+	b.WriteString("## Alerts\n\n")
 	for _, a := range p.Alerts {
 		fmt.Fprintf(&b, "### %s since %s\n\n", a.Status, a.StartsAt.Format(time.RFC3339))
 		for _, k := range sortedKeys(a.Labels) {
@@ -123,7 +187,7 @@ func (s *server) writeNote(p Payload, note string) (string, error) {
 	return path, os.WriteFile(path, []byte(note), 0o644)
 }
 
-func slackText(p Payload) string {
+func slackText(p Payload, triage string) string {
 	icon := ":rotating_light:"
 	if p.Status == "resolved" {
 		icon = ":white_check_mark:"
@@ -132,7 +196,26 @@ func slackText(p Payload) string {
 	if summary == "" {
 		summary = p.Alerts[0].Annotations["summary"]
 	}
-	return fmt.Sprintf("%s *%s* (%s, %d alert(s))\n%s\n_Triage: coming soon_", icon, alertName(p), p.Status, len(p.Alerts), summary)
+	msg := fmt.Sprintf("%s *%s* (%s, %d alert(s))\n%s", icon, alertName(p), p.Status, len(p.Alerts), summary)
+	if triage != "" {
+		// Slack mrkdwn uses *bold*, not **bold**, and has no headings.
+		t := strings.ReplaceAll(strings.Replace(triage, "## Triage\n", "", 1), "**", "*")
+		if len(t) > 2500 {
+			t = t[:2500] + "\n…"
+		}
+		msg += "\n\n" + t
+	}
+	return msg
+}
+
+// notifySlack never fails the request: the note on disk is the record.
+func (s *server) notifySlack(text string) {
+	if s.slackURL == "" {
+		return
+	}
+	if err := s.postSlack(text); err != nil {
+		log.Printf("slack: %v", err)
+	}
 }
 
 func (s *server) postSlack(text string) error {

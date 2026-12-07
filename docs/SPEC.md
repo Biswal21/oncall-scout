@@ -109,8 +109,8 @@ Later: a cheap model (`claude-haiku-5-5`) as a second opinion on borderline case
 ## 11. Milestones
 
 1. ✅ Receiver, notes, Slack.
-2. Tools, redaction and untrusted wrapping (no SDK needed).
-3. Agent loop with the replay model; first live triage.
+2. ✅ Tools, redaction and untrusted wrapping.
+3. ✅ Agent loop with the replay model. ⏳ First live triage.
 4. Lab: docker compose with Prometheus, Loki, Alertmanager and the victim services; the 10 + 2 scenarios.
 5. Noise gate, eval results in the README, demo video.
 
